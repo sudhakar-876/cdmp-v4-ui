@@ -1,36 +1,86 @@
-# This is a basic workflow to help you get started with Actions
+name: Build and Deploy qa-cdmp-v4-ui
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
-  push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+env:
+  GCP_PROJECT_ID: "c1exchange"
+  DOCKER_IMAGE_NAME: "qa-cdmp-v4-ui"
+  DOCKER_IMAGE_TAG: "v${{ github.run_number }}"
+  DOCKERFILE: "Dockerfile"
+  ARTIFACT_REGISTRY_REGION: "us-west1"
+  ARTIFACT_REGISTRY_REPO: "cdmp-v4-ui"
+  VM_NAME: "dev-cdmp"
+  CONTAINER_NAME: "qa-cdmp-v4-ui"
+  VM_ZONE: "us-west1-b"
+  SECRET_NAME: "qa-cdmp-v4-ui-secret"
+
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
+  build-and-deploy:
+    permissions:
+      contents: read
+      id-token: write
+
     runs-on: ubuntu-latest
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
+      - id: auth
+        name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: "projects/581238922338/locations/global/workloadIdentityPools/github2/providers/github-provider"
+          service_account: "github-artifact-pusher@c1exchange.iam.gserviceaccount.com"
 
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v3
+
+      - name: Configure Docker for Artifact Registry
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          gcloud auth configure-docker ${{ env.ARTIFACT_REGISTRY_REGION }}-docker.pkg.dev
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            -t ${{ env.ARTIFACT_REGISTRY_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REGISTRY_REPO }}/${{ env.DOCKER_IMAGE_NAME }}:${{ env.DOCKER_IMAGE_TAG }} \
+            -f ${{ env.DOCKERFILE }} .
+
+      - name: Push Docker image to Artifact Registry
+        run: |
+          docker push ${{ env.ARTIFACT_REGISTRY_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REGISTRY_REPO }}/${{ env.DOCKER_IMAGE_NAME }}:${{ env.DOCKER_IMAGE_TAG }}
+
+      - name: SSH into GCE VM and Deploy
+        env:
+          FULL_IMAGE_NAME: ${{ env.ARTIFACT_REGISTRY_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REGISTRY_REPO }}/${{ env.DOCKER_IMAGE_NAME }}
+        run: |
+          gcloud compute ssh ${{ env.VM_NAME }} \
+            --project=${{ env.GCP_PROJECT_ID }} \
+            --zone=${{ env.VM_ZONE }} \
+            --tunnel-through-iap \
+            --command "
+          sudo -S su - ubuntu <<'EOF'
+          set -e
+
+          gcloud auth configure-docker ${{ env.ARTIFACT_REGISTRY_REGION }}-docker.pkg.dev --quiet
+
+          gcloud secrets versions access latest \
+            --secret=${{ env.SECRET_NAME }} \
+            --project=${{ env.GCP_PROJECT_ID }} | \
+            jq -r 'to_entries | .[] | \"\(.key)=\(.value)\"' > /tmp/.env.qa_ui
+
+          docker pull ${{ env.FULL_IMAGE_NAME }}:${{ env.DOCKER_IMAGE_TAG }}
+
+          docker stop ${{ env.CONTAINER_NAME }} || true
+          docker rm ${{ env.CONTAINER_NAME }} || true
+
+          docker run -d \
+            --name ${{ env.CONTAINER_NAME }} \
+            -p 5200:4200 \
+            --env-file /tmp/.env.qa_ui \
+            ${{ env.FULL_IMAGE_NAME }}:${{ env.DOCKER_IMAGE_TAG }}
+
+          docker image prune -af
+          rm -f /tmp/.env.qa_ui
+          EOF"
